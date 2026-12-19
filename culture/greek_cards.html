@@ -778,6 +778,21 @@
   </div>
 </div>
 
+<!-- ══ CLOUD ERROR ══ -->
+<div class="screen" id="screen-cloud-error">
+  <div class="top-bar">
+    <div class="back-btn" onclick="goBack()">← Назад</div>
+    <div></div>
+    <div></div>
+  </div>
+  <div class="centered-screen">
+    <div class="big-emoji">☁️</div>
+    <div class="big-title">Прогресс не загрузился</div>
+    <div class="big-sub">Колода не открыта, чтобы не потерять<br>выученные и отложенные слова.<br>Проверь интернет и попробуй ещё раз</div>
+    <button class="btn-primary" onclick="retryCloud()">Повторить</button>
+  </div>
+</div>
+
 <!-- ══ NO STAR ══ -->
 <div class="screen" id="screen-no-star">
   <div class="top-bar">
@@ -1160,16 +1175,32 @@ function csSet(key, val) {
     });
   } catch (e) { console.warn('CloudStorage setItem threw', key, e); }
 }
-function csGet(key) {
-  return new Promise(resolve => {
+// Одна попытка чтения. null — ключа нет (или хранилища нет вовсе: вне Telegram и в
+// старых клиентах getItem бросает исключение сразу). Ошибка и молчание облака — это
+// reject: раньше они тоже давали null, выглядели как «пустой список», и следующая
+// запись затирала весь прогресс.
+function csGetOnce(key) {
+  return new Promise((resolve, reject) => {
     if (!tg?.CloudStorage) { resolve(null); return; }
+    const timer = setTimeout(() => reject(new Error('CloudStorage timeout: ' + key)), CS_TIMEOUT);
     try {
       tg.CloudStorage.getItem(key, (err, val) => {
-        if (err || !val) { resolve(null); return; }
+        clearTimeout(timer);
+        if (err) { reject(new Error('CloudStorage getItem failed: ' + key + ' ' + err)); return; }
+        if (!val) { resolve(null); return; }
         try { resolve(JSON.parse(val)); } catch { resolve(null); }
       });
-    } catch { resolve(null); }
+    } catch { clearTimeout(timer); resolve(null); }
   });
+}
+async function csGet(key) {
+  let lastErr;
+  for (let i = 0; i < CS_RETRY_DELAYS.length + 1; i++) {
+    if (i) await new Promise(r => setTimeout(r, CS_RETRY_DELAYS[i - 1]));
+    try { return await csGetOnce(key); } catch (e) { lastErr = e; }
+  }
+  console.warn(lastErr);
+  throw lastErr;
 }
 function csDel(key) {
   if (!tg?.CloudStorage) return;
@@ -1180,7 +1211,8 @@ function csDel(key) {
 // CloudStorage не принимает значение длиннее 4096 символов и молча теряет запись.
 // В базовом ключе лежит {n: <число частей>}, сами части — в baseKey__0, baseKey__1, …
 const CS_MAX_VALUE = 3800;
-const CS_TIMEOUT = 4000;
+const CS_TIMEOUT = 3000;            // на одну попытку чтения
+const CS_RETRY_DELAYS = [300, 900]; // паузы перед повторными попытками
 
 const csListCache = {};   // baseKey → актуальный массив ключей
 const csListLoading = {}; // baseKey → промис первой загрузки
@@ -1208,10 +1240,10 @@ async function csReadList(baseKey) {
   if (Array.isArray(head)) return head.map(csToKey).filter(Boolean);
   const n = head && typeof head.n === 'number' ? head.n : 0;
   if (!n) return [];
-  csChunkCount[baseKey] = n;
   const parts = await Promise.all(
     Array.from({ length: n }, (_, i) => csGet(baseKey + '__' + i))
   );
+  csChunkCount[baseKey] = n;
   return parts.flatMap(p => (Array.isArray(p) ? p : [])).map(csToKey).filter(Boolean);
 }
 
@@ -1223,40 +1255,46 @@ function csWriteList(baseKey, keys) {
   csChunkCount[baseKey] = chunks.length;
 }
 
+// Сбой чтения не кэшируется и не превращается в пустой список: промис отклоняется,
+// а следующий вызов читает облако заново.
 function csLoadList(baseKey) {
   if (baseKey in csListCache) return Promise.resolve(csListCache[baseKey]);
   if (baseKey in csListLoading) return csListLoading[baseKey];
-  const p = csReadList(baseKey)
-    .catch(() => [])
-    .then(list => {
+  const p = csReadList(baseKey).then(
+    list => {
       if (!(baseKey in csListCache)) csListCache[baseKey] = list;
       delete csListLoading[baseKey];
       return csListCache[baseKey];
-    });
+    },
+    err => { delete csListLoading[baseKey]; throw err; }
+  );
   csListLoading[baseKey] = p;
   return p;
 }
 
 // Кэш читается ПОСЛЕ await, поэтому подряд идущие нажатия ★ не затирают друг друга:
 // раньше каждый вызов читал хранилище параллельно и записывал только своё слово.
+// Если список прочитать не удалось, ничего не пишем: запись затёрла бы то, что в облаке.
 async function csAddToList(baseKey, keys) {
-  await csLoadList(baseKey);
+  try { await csLoadList(baseKey); } catch { return false; }
   const cur = csListCache[baseKey] || [];
   const have = new Set(cur);
   const merged = cur.concat(keys.filter(k => k && !have.has(k)));
-  if (merged.length === cur.length) return;
+  if (merged.length === cur.length) return true;
   csListCache[baseKey] = merged;
   csWriteList(baseKey, merged);
+  return true;
 }
 
 async function csRemoveFromList(baseKey, keys) {
   const drop = new Set(Array.isArray(keys) ? keys : [keys]);
-  await csLoadList(baseKey);
+  try { await csLoadList(baseKey); } catch { return false; }
   const cur = csListCache[baseKey] || [];
   const next = cur.filter(k => !drop.has(k));
-  if (next.length === cur.length) return;
+  if (next.length === cur.length) return true;
   csListCache[baseKey] = next;
   csWriteList(baseKey, next);
+  return true;
 }
 
 function csSetList(baseKey, keys) {
@@ -1279,18 +1317,29 @@ async function loadMastered(deckId) { return await csLoadList(masteredKey(deckId
 
 function saveActiveRound1(deckId, keys) { csSetList('active1_' + deckId, keys); }
 
-// Возвращает ok:false, если хранилище не ответило вовремя — тогда прогресс не перезаписываем.
+// Возвращает ok:false, если прогресс прочитать не удалось (все попытки исчерпаны) —
+// тогда колоду не открываем вовсе: иначе выученное показалось бы заново.
 async function loadDeckState(deckId) {
-  const res = await Promise.race([
-    Promise.all([
-      csLoadList(starKey(deckId)),
-      csLoadList(masteredKey(deckId)),
-      csLoadList('active1_' + deckId)
-    ]),
-    new Promise(r => setTimeout(() => r(null), CS_TIMEOUT))
+  // allSettled: ждём все три чтения до конца, чтобы «Повторить» не подхватил ещё не упавшую попытку.
+  const res = await Promise.allSettled([
+    csLoadList(starKey(deckId)),
+    csLoadList(masteredKey(deckId)),
+    csLoadList('active1_' + deckId)
   ]);
-  if (!res) return { star: [], mastered: [], active: [], ok: false };
-  return { star: res[0], mastered: res[1], active: res[2], ok: true };
+  if (res.some(r => r.status !== 'fulfilled')) return { star: [], mastered: [], active: [], ok: false };
+  return { star: res[0].value, mastered: res[1].value, active: res[2].value, ok: true };
+}
+
+// Экран «прогресс недоступен»: «Повторить» запускает то же действие ещё раз.
+let cloudRetry = null;
+function showCloudError(retry) {
+  cloudRetry = retry;
+  showScreen('screen-cloud-error');
+}
+function retryCloud() {
+  const fn = cloudRetry;
+  cloudRetry = null;
+  if (fn) fn(); else goBack();
 }
 
 // ── СЕССИЯ: СЛОВА ──
@@ -1305,6 +1354,7 @@ async function startSession(deck_data, startRound, fromSection) {
   showScreen('screen-loading');
 
   const state = await loadDeckState(deck_data.id);
+  if (!state.ok) { showCloudError(() => startSession(deck_data, 1)); return; }
   const excludeSet = new Set([...state.star, ...state.mastered]);
   const byKey = new Map(deck_data.words.map(w => [w.w, w]));
 
@@ -1317,7 +1367,7 @@ async function startSession(deck_data, startRound, fromSection) {
     const need = Math.min(ROUND_SIZE - activeKeys.length, pool.length);
     activeKeys = [...activeKeys, ...shuffle(pool).slice(0, need).map(w => w.w)];
   }
-  if (state.ok) saveActiveRound1(deck_data.id, activeKeys);
+  saveActiveRound1(deck_data.id, activeKeys);
 
   activeSlots = shuffle(activeKeys.map(k => byKey.get(k)).filter(Boolean));
   again = []; starWords = []; mastered = [];
@@ -1342,6 +1392,10 @@ async function startSession(deck_data, startRound, fromSection) {
 // extraKeys — слова, отложенные в текущей сессии: их запись в облако могла ещё не завершиться.
 async function beginRound2(deck_data, extraKeys) {
   const state = await loadDeckState(deck_data.id);
+  if (!state.ok) {
+    showCloudError(() => { showScreen('screen-loading'); beginRound2(deck_data, extraKeys); });
+    return;
+  }
   const masteredSet = new Set(state.mastered);
   const byKey = new Map(deck_data.words.map(w => [w.w, w]));
   const keys = [...new Set([...state.star, ...(extraKeys || [])])].filter(k => !masteredSet.has(k));
@@ -1466,6 +1520,7 @@ async function startFactSession(factDeck) {
   showScreen('screen-loading');
 
   const state = await loadDeckState(factDeck.id);
+  if (!state.ok) { showCloudError(() => startFactSession(factDeck)); return; }
   const byKey = new Map(factDeck.facts.map(f => [f.name, f]));
   const excludeSet = new Set(state.mastered);
 
@@ -1476,7 +1531,7 @@ async function startFactSession(factDeck) {
     const need = Math.min(ROUND_SIZE - activeKeys.length, pool.length);
     activeKeys = [...activeKeys, ...shuffle(pool).slice(0, need).map(f => f.name)];
   }
-  if (state.ok) saveActiveRound1(factDeck.id, activeKeys);
+  saveActiveRound1(factDeck.id, activeKeys);
 
   if (!activeKeys.length) {
     document.getElementById('fact-done-sub').textContent = 'Все факты отмечены как выученные';
@@ -2632,10 +2687,17 @@ async function renderAllMastered() {
   list.innerHTML = '<div style="font-size:13px;color:var(--muted);padding:20px 0;text-align:center;">Загрузка...</div>';
 
   const defs = allMasteredDeckDefs();
-  const results = await Promise.all(defs.map(async d => {
-    const keys = await loadMastered(d.id);
-    return { deck: d, words: keys.map(k => d.byKey.get(k)).filter(Boolean) };
-  }));
+  let results;
+  try {
+    results = await Promise.all(defs.map(async d => {
+      const keys = await loadMastered(d.id);
+      return { deck: d, words: keys.map(k => d.byKey.get(k)).filter(Boolean) };
+    }));
+  } catch {
+    // Пустой экран «Пока ничего нет» здесь был бы неправдой: слова есть, их не удалось прочитать.
+    showCloudError(() => { showScreen('screen-all-mastered'); renderAllMastered(); });
+    return;
+  }
 
   list.innerHTML = '';
   const total = results.reduce((s, r) => s + r.words.length, 0);
@@ -2837,7 +2899,8 @@ async function renderDeckProgress() {
     const id = span.dataset.deck;
     const total = deckWordCount(id);
     if (!total) return;
-    const n = (await loadMastered(id)).length;
+    let n;
+    try { n = (await loadMastered(id)).length; } catch { return; } // не рисуем «0 выучено», если облако не ответило
     const pct = Math.min(100, Math.round((n / total) * 100));
     const meta = span.closest('.deck-meta');
     let prog = meta.nextElementSibling;
