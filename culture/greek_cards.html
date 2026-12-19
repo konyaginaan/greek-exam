@@ -1175,10 +1175,6 @@ function csSet(key, val) {
     });
   } catch (e) { console.warn('CloudStorage setItem threw', key, e); }
 }
-// Одна попытка чтения. null — ключа нет (или хранилища нет вовсе: вне Telegram и в
-// старых клиентах getItem бросает исключение сразу). Ошибка и молчание облака — это
-// reject: раньше они тоже давали null, выглядели как «пустой список», и следующая
-// запись затирала весь прогресс.
 // То же, что csSet, но с ответом: true — облако подтвердило запись (или хранилища нет).
 function csSetConfirmed(key, val) {
   return new Promise(resolve => {
@@ -1189,19 +1185,39 @@ function csSetConfirmed(key, val) {
     } catch { clearTimeout(timer); resolve(true); }
   });
 }
+// Чтения, запрошенные одновременно, уходят в облако одним запросом getItems (до
+// CS_READ_BATCH ключей): десятки отдельных getItem при запуске облако не успевало
+// обслужить за время ожидания, и прогресс считался недоступным.
+const CS_READ_BATCH = 20;
+let csReadQueue = []; // [{ key, resolve, reject }]
+// Одна попытка чтения. null — ключа нет (или хранилища нет вовсе: вне Telegram и в
+// старых клиентах getItems бросает исключение сразу). Ошибка и молчание облака — это
+// reject: раньше они тоже давали null, выглядели как «пустой список», и следующая
+// запись затирала весь прогресс.
 function csGetOnce(key) {
   return new Promise((resolve, reject) => {
     if (!tg?.CloudStorage) { resolve(null); return; }
-    const timer = setTimeout(() => reject(new Error('CloudStorage timeout: ' + key)), CS_TIMEOUT);
-    try {
-      tg.CloudStorage.getItem(key, (err, val) => {
-        clearTimeout(timer);
-        if (err) { reject(new Error('CloudStorage getItem failed: ' + key + ' ' + err)); return; }
-        if (!val) { resolve(null); return; }
-        try { resolve(JSON.parse(val)); } catch { resolve(null); }
-      });
-    } catch { clearTimeout(timer); resolve(null); }
+    csReadQueue.push({ key, resolve, reject });
+    if (csReadQueue.length === 1) setTimeout(csFlushReads, 0);
   });
+}
+function csFlushReads() {
+  const queue = csReadQueue;
+  csReadQueue = [];
+  for (let i = 0; i < queue.length; i += CS_READ_BATCH) csReadBatch(queue.slice(i, i + CS_READ_BATCH));
+}
+function csReadBatch(items) {
+  let done = false;
+  const finish = fn => { if (done) return; done = true; clearTimeout(timer); items.forEach(fn); };
+  const parse = val => { if (!val) return null; try { return JSON.parse(val); } catch { return null; } };
+  const timer = setTimeout(() => finish(it => it.reject(new Error('CloudStorage timeout: ' + it.key))), CS_TIMEOUT);
+  const keys = [...new Set(items.map(it => it.key))];
+  try {
+    tg.CloudStorage.getItems(keys, (err, values) => {
+      if (err || !values) { finish(it => it.reject(new Error('CloudStorage getItems failed: ' + it.key + ' ' + err))); return; }
+      finish(it => it.resolve(parse(values[it.key])));
+    });
+  } catch { finish(it => it.resolve(null)); }
 }
 async function csGet(key) {
   let lastErr;
@@ -1221,7 +1237,7 @@ function csDel(key) {
 // CloudStorage не принимает значение длиннее 4096 символов и молча теряет запись.
 // В базовом ключе лежит {n: <число частей>}, сами части — в baseKey__0, baseKey__1, …
 const CS_MAX_VALUE = 3800;
-const CS_TIMEOUT = 3000;            // на одну попытку чтения
+const CS_TIMEOUT = 6000;            // на одну попытку чтения
 const CS_RETRY_DELAYS = [300, 900]; // паузы перед повторными попытками
 
 const csListCache = {};   // baseKey → актуальный массив ключей
@@ -1333,7 +1349,7 @@ const masteredKey = deckId => 'mastered_' + deckId;
 // тематических колод и пишет отметку в ту колоду, где слово живёт (если слово есть
 // в двух колодах — в обе). Своим остаётся только рабочий набор active1_all_words.
 const ALL_WORDS_ID = 'all_words';
-const CS_BATCH = 8; // сколько списков читаем одновременно
+const CS_BATCH = 25; // сколько списков читаем одновременно
 
 function wordDecks() { return [...DECKS, ...ALL_TOPIC_DECKS]; }
 
