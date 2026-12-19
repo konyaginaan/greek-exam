@@ -1179,6 +1179,16 @@ function csSet(key, val) {
 // старых клиентах getItem бросает исключение сразу). Ошибка и молчание облака — это
 // reject: раньше они тоже давали null, выглядели как «пустой список», и следующая
 // запись затирала весь прогресс.
+// То же, что csSet, но с ответом: true — облако подтвердило запись (или хранилища нет).
+function csSetConfirmed(key, val) {
+  return new Promise(resolve => {
+    if (!tg?.CloudStorage) { resolve(true); return; }
+    const timer = setTimeout(() => resolve(false), CS_TIMEOUT);
+    try {
+      tg.CloudStorage.setItem(key, JSON.stringify(val), err => { clearTimeout(timer); resolve(!err); });
+    } catch { clearTimeout(timer); resolve(true); }
+  });
+}
 function csGetOnce(key) {
   return new Promise((resolve, reject) => {
     if (!tg?.CloudStorage) { resolve(null); return; }
@@ -1257,6 +1267,19 @@ function csWriteList(baseKey, keys) {
 
 // Сбой чтения не кэшируется и не превращается в пустой список: промис отклоняется,
 // а следующий вызов читает облако заново.
+// Запись списка с подтверждением — для переноса, где нельзя стирать старое, пока новое не легло.
+async function csWriteListConfirmed(baseKey, keys) {
+  const chunks = csChunk(keys);
+  const oks = await Promise.all([
+    ...chunks.map((c, i) => csSetConfirmed(baseKey + '__' + i, c)),
+    csSetConfirmed(baseKey, { n: chunks.length })
+  ]);
+  if (!oks.every(Boolean)) return false;
+  for (let i = chunks.length; i < (csChunkCount[baseKey] || 0); i++) csDel(baseKey + '__' + i);
+  csChunkCount[baseKey] = chunks.length;
+  return true;
+}
+
 function csLoadList(baseKey) {
   if (baseKey in csListCache) return Promise.resolve(csListCache[baseKey]);
   if (baseKey in csListLoading) return csListLoading[baseKey];
@@ -1305,11 +1328,121 @@ function csSetList(baseKey, keys) {
 const starKey = deckId => 'star_' + deckId;
 const masteredKey = deckId => 'mastered_' + deckId;
 
-async function saveStarWords(deckId, wordKeys) { await csAddToList(starKey(deckId), wordKeys); }
+// ── «ВСЕ СЛОВА»: ОБЩИЙ ПРОГРЕСС С ТЕМАТИЧЕСКИМИ КОЛОДАМИ ──
+// У колоды «Все слова» нет своих списков ★ и «выучено»: она читает списки всех
+// тематических колод и пишет отметку в ту колоду, где слово живёт (если слово есть
+// в двух колодах — в обе). Своим остаётся только рабочий набор active1_all_words.
+const ALL_WORDS_ID = 'all_words';
+const CS_BATCH = 8; // сколько списков читаем одновременно
+
+function wordDecks() { return [...DECKS, ...ALL_TOPIC_DECKS]; }
+
+let wordOwnersMap = null; // греческое слово → [id колод, где оно есть]
+function groupByOwner(keys) {
+  if (!wordOwnersMap) {
+    wordOwnersMap = new Map();
+    wordDecks().forEach(d => d.words.forEach(w => {
+      const ids = wordOwnersMap.get(w.w);
+      if (!ids) wordOwnersMap.set(w.w, [d.id]);
+      else if (!ids.includes(d.id)) ids.push(d.id);
+    }));
+  }
+  const byDeck = new Map();
+  keys.forEach(k => (wordOwnersMap.get(k) || []).forEach(id => {
+    if (!byDeck.has(id)) byDeck.set(id, []);
+    byDeck.get(id).push(k);
+  }));
+  return byDeck;
+}
+
+// Читает много списков порциями; если хоть один не прочитался — ошибка.
+async function csLoadLists(baseKeys) {
+  const out = [];
+  for (let i = 0; i < baseKeys.length; i += CS_BATCH) {
+    const res = await Promise.allSettled(baseKeys.slice(i, i + CS_BATCH).map(csLoadList));
+    const bad = res.find(r => r.status !== 'fulfilled');
+    if (bad) throw bad.reason;
+    res.forEach(r => out.push(r.value));
+  }
+  return out;
+}
+
+// Разовый перенос старого отдельного прогресса «Всех слов» в тематические колоды.
+// Старые списки очищаются только после того, как облако подтвердило новые записи,
+// и перед очисткой копируются в bak_*. Ошибка чтения — исключение, повтор в следующий раз.
+let allWordsMigration = null;
+function migrateAllWords() {
+  if (!allWordsMigration) {
+    allWordsMigration = runAllWordsMigration().catch(e => { allWordsMigration = null; throw e; });
+  }
+  return allWordsMigration;
+}
+async function runAllWordsMigration() {
+  const [oldMastered, oldStar] = await csLoadLists([masteredKey(ALL_WORDS_ID), starKey(ALL_WORDS_ID)]);
+  if (!oldMastered.length && !oldStar.length) return true;
+
+  const masteredByDeck = groupByOwner(oldMastered);
+  const starByDeck = groupByOwner(oldStar);
+  const ids = [...new Set([...masteredByDeck.keys(), ...starByDeck.keys()])];
+  await csLoadLists([...ids.map(masteredKey), ...ids.map(starKey)]);
+
+  let ok = true;
+  for (const id of ids) {
+    const curM = csListCache[masteredKey(id)], curS = csListCache[starKey(id)];
+    const nextM = [...new Set([...curM, ...(masteredByDeck.get(id) || [])])];
+    const inM = new Set(nextM);
+    const nextS = [...new Set([...curS, ...(starByDeck.get(id) || [])])].filter(k => !inM.has(k));
+    if (nextM.length !== curM.length) {
+      csListCache[masteredKey(id)] = nextM;
+      if (!(await csWriteListConfirmed(masteredKey(id), nextM))) ok = false;
+    }
+    if (nextS.length !== curS.length || nextS.some((k, i) => k !== curS[i])) {
+      csListCache[starKey(id)] = nextS;
+      if (!(await csWriteListConfirmed(starKey(id), nextS))) ok = false;
+    }
+  }
+  if (!ok) { allWordsMigration = null; return false; } // старое не трогаем, повторим позже
+
+  const bakOk = (await csWriteListConfirmed('bak_' + masteredKey(ALL_WORDS_ID), oldMastered))
+    && (await csWriteListConfirmed('bak_' + starKey(ALL_WORDS_ID), oldStar));
+  if (!bakOk) { allWordsMigration = null; return false; }
+  csSetList(masteredKey(ALL_WORDS_ID), []);
+  csSetList(starKey(ALL_WORDS_ID), []);
+  return true;
+}
+
+// Состояние «Всех слов» = объединение списков всех тематических колод
+// (плюс старые списки самой колоды, пока перенос не завершился).
+async function loadAllWordsState() {
+  await migrateAllWords();
+  const ids = wordDecks().map(d => d.id);
+  const lists = await csLoadLists([
+    ...ids.map(masteredKey), masteredKey(ALL_WORDS_ID),
+    ...ids.map(starKey), starKey(ALL_WORDS_ID),
+    'active1_' + ALL_WORDS_ID
+  ]);
+  const n = ids.length + 1;
+  const mastered = [...new Set(lists.slice(0, n).flat())];
+  const inM = new Set(mastered);
+  const star = [...new Set(lists.slice(n, 2 * n).flat())].filter(k => !inM.has(k));
+  return { star, mastered, active: lists[2 * n], ok: true };
+}
+
+async function saveStarWords(deckId, wordKeys) {
+  if (deckId === ALL_WORDS_ID) {
+    for (const [id, keys] of groupByOwner(wordKeys)) await saveStarWords(id, keys);
+    return;
+  }
+  await csAddToList(starKey(deckId), wordKeys);
+}
 async function loadStarWords(deckId) { return await csLoadList(starKey(deckId)); }
 
 // Выученное слово покидает и колоду рус → греч, иначе список ★ растёт бесконечно.
 async function saveMastered(deckId, wordKeys) {
+  if (deckId === ALL_WORDS_ID) {
+    for (const [id, keys] of groupByOwner(wordKeys)) await saveMastered(id, keys);
+    return;
+  }
   await csAddToList(masteredKey(deckId), wordKeys);
   await csRemoveFromList(starKey(deckId), wordKeys);
 }
@@ -1320,6 +1453,10 @@ function saveActiveRound1(deckId, keys) { csSetList('active1_' + deckId, keys); 
 // Возвращает ok:false, если прогресс прочитать не удалось (все попытки исчерпаны) —
 // тогда колоду не открываем вовсе: иначе выученное показалось бы заново.
 async function loadDeckState(deckId) {
+  if (deckId === ALL_WORDS_ID) {
+    try { return await loadAllWordsState(); }
+    catch { return { star: [], mastered: [], active: [], ok: false }; }
+  }
   // allSettled: ждём все три чтения до конца, чтобы «Повторить» не подхватил ещё не упавшую попытку.
   const res = await Promise.allSettled([
     csLoadList(starKey(deckId)),
@@ -2689,6 +2826,7 @@ async function renderAllMastered() {
   const defs = allMasteredDeckDefs();
   let results;
   try {
+    await migrateAllWords();
     results = await Promise.all(defs.map(async d => {
       const keys = await loadMastered(d.id);
       return { deck: d, words: keys.map(k => d.byKey.get(k)).filter(Boolean) };
@@ -2900,7 +3038,13 @@ async function renderDeckProgress() {
     const total = deckWordCount(id);
     if (!total) return;
     let n;
-    try { n = (await loadMastered(id)).length; } catch { return; } // не рисуем «0 выучено», если облако не ответило
+    try {
+      if (id === ALL_WORDS_ID) {
+        await migrateAllWords();
+        const lists = await csLoadLists([...wordDecks().map(d => masteredKey(d.id)), masteredKey(ALL_WORDS_ID)]);
+        n = lists.reduce((sum, l) => sum + l.length, 0);
+      } else n = (await loadMastered(id)).length;
+    } catch { return; } // не рисуем «0 выучено», если облако не ответило
     const pct = Math.min(100, Math.round((n / total) * 100));
     const meta = span.closest('.deck-meta');
     let prog = meta.nextElementSibling;
